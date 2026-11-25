@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,42 @@ func TestRoutine_Initialize(t *testing.T) {
 
 		routine := httpdaemon.NewRoutine(&http.Server{Addr: ln.Addr().String()})
 		assert.Error(t, routine.Initialize(context.Background()))
+	})
+
+	t.Run("should panic if initialized with a nil listen func", func(t *testing.T) {
+		routine := httpdaemon.NewRoutine(&http.Server{}, httpdaemon.WithListenFunc(nil))
+
+		assert.PanicsWithValue(t, "httpdaemon: nil listen func", func() {
+			_ = routine.Initialize(context.Background())
+		})
+	})
+
+	t.Run("should call the listen func with the network and resolved address", func(t *testing.T) {
+		tests := map[string]struct {
+			addr string
+			want string
+		}{
+			"default address": {addr: "", want: ":http"},
+			"server address":  {addr: "127.0.0.1:8080", want: "127.0.0.1:8080"},
+		}
+
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				listenErr := errors.New("listen")
+
+				var gotNetwork, gotAddr string
+				routine := httpdaemon.NewRoutine(&http.Server{Addr: tt.addr},
+					httpdaemon.WithListenFunc(func(_ context.Context, network, addr string) (net.Listener, error) {
+						gotNetwork, gotAddr = network, addr
+						return nil, listenErr
+					}),
+				)
+
+				assert.ErrorIs(t, routine.Initialize(context.Background()), listenErr)
+				assert.Equal(t, "tcp", gotNetwork)
+				assert.Equal(t, tt.want, gotAddr)
+			})
+		}
 	})
 }
 
@@ -93,6 +130,49 @@ func TestRoutine_Run(t *testing.T) {
 		close(stop)
 		assert.ErrorIs(t, receive(t, errCh), stopErr)
 		assert.ErrorIs(t, receive(t, stopped), context.Canceled)
+	})
+
+	t.Run("should serve HTTP on a listener from a wrapped DefaultListenFunc", func(t *testing.T) {
+		served := make(chan net.Listener, 1)
+		stop := make(chan struct{})
+		stopErr := errors.New("stop")
+
+		var wrapped *countingListener
+		server := &http.Server{
+			Addr: "127.0.0.1:0",
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "hello")
+			}),
+		}
+
+		routine := httpdaemon.NewRoutine(server,
+			httpdaemon.WithListenFunc(func(ctx context.Context, network, addr string) (net.Listener, error) {
+				ln, err := httpdaemon.DefaultListenFunc(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wrapped = &countingListener{Listener: ln}
+				return wrapped, nil
+			}),
+			httpdaemon.OnServe(func(ln net.Listener, _ *http.Server) {
+				served <- ln
+			}),
+		)
+
+		errCh := runUntilStopped(time.Second, routine, stop, stopErr)
+		ln := receive(t, served)
+		assert.Same(t, wrapped, ln)
+
+		client := &http.Client{Timeout: time.Second}
+		resp, err := client.Get("http://" + ln.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.GreaterOrEqual(t, wrapped.accepted.Load(), int32(1))
+
+		close(stop)
+		assert.ErrorIs(t, receive(t, errCh), stopErr)
 	})
 
 	t.Run("should return ErrAlreadyStopped if the server was stopped before the routine starts", func(t *testing.T) {
@@ -170,6 +250,19 @@ func TestRoutine_Run(t *testing.T) {
 		assert.ErrorIs(t, receive(t, stopped), context.Canceled)
 		assert.Error(t, receive(t, requestErrCh))
 	})
+}
+
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return conn, err
 }
 
 func runUntilStopped(

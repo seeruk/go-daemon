@@ -9,8 +9,28 @@ import (
 	"github.com/seeruk/go-daemon"
 )
 
+// ListenFunc creates the listener that the server will serve on. It is called by Initialize with the
+// network and the address the routine should listen on. Its signature matches that of
+// (*net.ListenConfig).Listen, so a configured net.ListenConfig's Listen method can be used directly.
+type ListenFunc func(ctx context.Context, network, address string) (net.Listener, error)
+
+// DefaultListenFunc is the ListenFunc used by a Routine if none is provided. It can be wrapped by a
+// custom ListenFunc that only wants to modify the default behaviour, e.g. by wrapping the listener.
+func DefaultListenFunc(ctx context.Context, network, address string) (net.Listener, error) {
+	var lc net.ListenConfig
+	return lc.Listen(ctx, network, address)
+}
+
 // Option is a function that is used to configure an HTTP server Routine.
 type Option func(*Routine)
+
+// WithListenFunc sets the function used to create the server's listener when the routine is
+// initialized. By default, DefaultListenFunc is used.
+func WithListenFunc(fn ListenFunc) Option {
+	return func(r *Routine) {
+		r.listen = fn
+	}
+}
 
 // OnServe sets the callback to be called when the server is starting to listen. The callback will
 // be called with the listener and server, so information can be pulled from them.
@@ -34,6 +54,7 @@ func OnStop(cb func(net.Listener, *http.Server, error)) Option {
 type Routine struct {
 	listener net.Listener
 	server   *http.Server
+	listen   ListenFunc
 	serve    func(net.Listener, *http.Server) error
 
 	onServe func(net.Listener, *http.Server)
@@ -44,6 +65,7 @@ type Routine struct {
 func NewRoutine(server *http.Server, opts ...Option) *Routine {
 	r := &Routine{
 		server: server,
+		listen: DefaultListenFunc,
 		serve: func(l net.Listener, s *http.Server) error {
 			return s.Serve(l)
 		},
@@ -58,6 +80,7 @@ func NewRoutine(server *http.Server, opts ...Option) *Routine {
 func NewRoutineWithTLS(server *http.Server, certFile, keyFile string, opts ...Option) *Routine {
 	r := &Routine{
 		server: server,
+		listen: DefaultListenFunc,
 		serve: func(l net.Listener, s *http.Server) error {
 			return s.ServeTLS(l, certFile, keyFile)
 		},
@@ -68,10 +91,14 @@ func NewRoutineWithTLS(server *http.Server, certFile, keyFile string, opts ...Op
 	return r
 }
 
-// Initialize attempts to bind to the address requested on the server provided to this routine.
+// Initialize attempts to bind to the address requested on the server provided to this routine,
+// using the routine's ListenFunc.
 func (r *Routine) Initialize(ctx context.Context) error {
 	if r.server == nil {
 		panic("httpdaemon: nil server")
+	}
+	if r.listen == nil {
+		panic("httpdaemon: nil listen func")
 	}
 
 	addr := r.server.Addr
@@ -79,9 +106,7 @@ func (r *Routine) Initialize(ctx context.Context) error {
 		addr = ":http"
 	}
 
-	var lc net.ListenConfig
-
-	listener, err := lc.Listen(ctx, "tcp", addr)
+	listener, err := r.listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}

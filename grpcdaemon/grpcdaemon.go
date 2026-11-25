@@ -9,8 +9,28 @@ import (
 	"google.golang.org/grpc"
 )
 
+// ListenFunc creates the listener that the server will serve on. It is called by Initialize with the
+// network and the address the routine should listen on. Its signature matches that of
+// (*net.ListenConfig).Listen, so a configured net.ListenConfig's Listen method can be used directly.
+type ListenFunc func(ctx context.Context, network, address string) (net.Listener, error)
+
+// DefaultListenFunc is the ListenFunc used by a Routine if none is provided. It can be wrapped by a
+// custom ListenFunc that only wants to modify the default behaviour, e.g. by wrapping the listener.
+func DefaultListenFunc(ctx context.Context, network, address string) (net.Listener, error) {
+	var lc net.ListenConfig
+	return lc.Listen(ctx, network, address)
+}
+
 // Option is a function that is used to configure a gRPC server Routine.
 type Option func(*Routine)
+
+// WithListenFunc sets the function used to create the server's listener when the routine is
+// initialized. By default, DefaultListenFunc is used.
+func WithListenFunc(fn ListenFunc) Option {
+	return func(r *Routine) {
+		r.listen = fn
+	}
+}
 
 // OnServe sets the callback to be called when the server is starting to listen. The callback will
 // be called with the listener and server, so information can be pulled from them.
@@ -32,6 +52,7 @@ type Routine struct {
 	listener net.Listener
 	server   *grpc.Server
 	addr     string
+	listen   ListenFunc
 
 	onServe func(net.Listener, *grpc.Server)
 	onStop  func(net.Listener, *grpc.Server, error)
@@ -42,6 +63,7 @@ func NewRoutine(server *grpc.Server, addr string, opts ...Option) *Routine {
 	r := &Routine{
 		server: server,
 		addr:   addr,
+		listen: DefaultListenFunc,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -53,15 +75,16 @@ func (r *Routine) Initialize(ctx context.Context) error {
 	if r.server == nil {
 		panic("grpcdaemon: nil server")
 	}
+	if r.listen == nil {
+		panic("grpcdaemon: nil listen func")
+	}
 
 	addr := r.addr
 	if addr == "" {
 		addr = ":50051"
 	}
 
-	var lc net.ListenConfig
-
-	listener, err := lc.Listen(ctx, "tcp", addr)
+	listener, err := r.listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}

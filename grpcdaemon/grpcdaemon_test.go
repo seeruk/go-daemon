@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,42 @@ func TestRoutine_Initialize(t *testing.T) {
 
 		routine := grpcdaemon.NewRoutine(grpc.NewServer(), ln.Addr().String())
 		assert.Error(t, routine.Initialize(context.Background()))
+	})
+
+	t.Run("should panic if initialized with a nil listen func", func(t *testing.T) {
+		routine := grpcdaemon.NewRoutine(grpc.NewServer(), "", grpcdaemon.WithListenFunc(nil))
+
+		assert.PanicsWithValue(t, "grpcdaemon: nil listen func", func() {
+			_ = routine.Initialize(context.Background())
+		})
+	})
+
+	t.Run("should call the listen func with the network and resolved address", func(t *testing.T) {
+		tests := map[string]struct {
+			addr string
+			want string
+		}{
+			"default address": {addr: "", want: ":50051"},
+			"routine address": {addr: "127.0.0.1:8080", want: "127.0.0.1:8080"},
+		}
+
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				listenErr := errors.New("listen")
+
+				var gotNetwork, gotAddr string
+				routine := grpcdaemon.NewRoutine(grpc.NewServer(), tt.addr,
+					grpcdaemon.WithListenFunc(func(_ context.Context, network, addr string) (net.Listener, error) {
+						gotNetwork, gotAddr = network, addr
+						return nil, listenErr
+					}),
+				)
+
+				assert.ErrorIs(t, routine.Initialize(context.Background()), listenErr)
+				assert.Equal(t, "tcp", gotNetwork)
+				assert.Equal(t, tt.want, gotAddr)
+			})
+		}
 	})
 }
 
@@ -90,6 +127,47 @@ func TestRoutine_Run(t *testing.T) {
 		close(stop)
 		assert.ErrorIs(t, receive(t, errCh), stopErr)
 		assert.ErrorIs(t, receive(t, stopped), context.Canceled)
+	})
+
+	t.Run("should serve gRPC on a listener from a wrapped DefaultListenFunc", func(t *testing.T) {
+		served := make(chan net.Listener, 1)
+		stop := make(chan struct{})
+		stopErr := errors.New("stop")
+
+		server := grpc.NewServer()
+		healthpb.RegisterHealthServer(server, health.NewServer())
+
+		var wrapped *countingListener
+		routine := grpcdaemon.NewRoutine(server, "127.0.0.1:0",
+			grpcdaemon.WithListenFunc(func(ctx context.Context, network, addr string) (net.Listener, error) {
+				ln, err := grpcdaemon.DefaultListenFunc(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				wrapped = &countingListener{Listener: ln}
+				return wrapped, nil
+			}),
+			grpcdaemon.OnServe(func(ln net.Listener, _ *grpc.Server) {
+				served <- ln
+			}),
+		)
+
+		errCh := runUntilStopped(time.Second, routine, stop, stopErr)
+		ln := receive(t, served)
+		assert.Same(t, wrapped, ln)
+
+		client := healthpb.NewHealthClient(newClient(t, ln.Addr()))
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		resp, err := client.Check(ctx, &healthpb.HealthCheckRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, healthpb.HealthCheckResponse_SERVING, resp.Status)
+		assert.GreaterOrEqual(t, wrapped.accepted.Load(), int32(1))
+
+		close(stop)
+		assert.ErrorIs(t, receive(t, errCh), stopErr)
 	})
 
 	t.Run("should return ErrAlreadyStopped if the server was stopped before the routine starts", func(t *testing.T) {
@@ -173,6 +251,19 @@ func (s *blockingHealthServer) Check(
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+type countingListener struct {
+	net.Listener
+	accepted atomic.Int32
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return conn, err
 }
 
 func newClient(t *testing.T, addr net.Addr) *grpc.ClientConn {
