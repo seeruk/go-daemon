@@ -81,7 +81,7 @@ func TestRoutine_Run(t *testing.T) {
 	})
 
 	t.Run("should panic if run without a force shutdown context", func(t *testing.T) {
-		routine := httpdaemon.NewRoutine(&http.Server{})
+		routine := httpdaemon.NewRoutine(&http.Server{Addr: "127.0.0.1:0"})
 
 		err := routine.Initialize(context.Background())
 		require.NoError(t, err)
