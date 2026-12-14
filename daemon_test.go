@@ -156,6 +156,59 @@ func Test_run(t *testing.T) {
 		})
 	})
 
+	t.Run("should return an initialize error if signalled while initializing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sigCh := make(chan os.Signal, 1)
+			errCh := make(chan error, 1)
+			initErr := errors.New("init error")
+
+			go func() {
+				errCh <- run(sigCh, time.Second, InitializableRoutineAdapter{
+					InitFunc: func(ctx context.Context) error {
+						<-ctx.Done()
+						return initErr
+					},
+					RunFunc: blockingRunFunc,
+				})
+			}()
+
+			synctest.Wait()
+			sigCh <- os.Interrupt
+
+			synctest.Wait()
+			assert.ErrorIs(t, <-errCh, initErr)
+		})
+	})
+
+	t.Run("should return a routine's error if another is cancelled first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sigCh := make(chan os.Signal, 1)
+			errCh := make(chan error, 1)
+			release := make(chan struct{})
+			runErr := errors.New("run error")
+
+			go func() {
+				errCh <- run(sigCh, time.Second,
+					basicRoutine(),
+					RoutineFunc(func(ctx context.Context) error {
+						<-release
+						return runErr
+					}),
+				)
+			}()
+
+			synctest.Wait()
+			sigCh <- os.Interrupt
+
+			// The first routine has been cancelled once everything's waiting again
+			synctest.Wait()
+			close(release)
+
+			synctest.Wait()
+			assert.ErrorIs(t, <-errCh, runErr)
+		})
+	})
+
 	t.Run("should not cancel other routines if a routine returns ErrCompleted", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			sigCh := make(chan os.Signal, 1)

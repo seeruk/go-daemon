@@ -66,19 +66,30 @@ func run(sigCh <-chan os.Signal, gracePeriod time.Duration, routines ...Routine)
 	stopCh := make(chan error, 1)
 	doneCh := make(chan error, 1)
 
-	once := sync.Once{}
-
 	go func() {
 		g, ctx := errgroup.WithContext(ctx)
 
 		// Allow routines to access the force shutdown signal so they can control shutdown.
 		ctx = context.WithValue(ctx, forceShutdownContextKey{}, forceCtx)
 
+		var once sync.Once
+		var firstErr error
+
+		// Cancels the other routines, keeping err if it's the first significant error.
+		stopWith := func(err error) {
+			if err := significantError(ctx, err); err != nil {
+				once.Do(func() {
+					firstErr = err
+					stopCh <- err
+				})
+			}
+			cancel()
+		}
+
 		for _, routine := range routines {
 			if initializable, ok := routine.(InitializableRoutine); ok {
 				if err := initializable.Initialize(ctx); err != nil {
-					sendSignificantError(ctx, err, &once, stopCh)
-					cancel() // Cancel the other routines if one fails to initialize
+					stopWith(err)
 					break
 				}
 			}
@@ -91,15 +102,17 @@ func run(sigCh <-chan os.Signal, gracePeriod time.Duration, routines ...Routine)
 						return nil
 					}
 
-					sendSignificantError(ctx, err, &once, stopCh)
-					cancel() // Cancel the other routines if one errs in-flight
+					stopWith(err)
 					return err
 				}
 				return nil
 			})
 		}
 
-		doneCh <- significantError(ctx, g.Wait())
+		// We don't use the error from Wait, as it's only from routines that ran, so it misses any
+		// from initialization. It can also be a context.Canceled that hides a significant error.
+		_ = g.Wait()
+		doneCh <- firstErr
 	}()
 
 	var stopErr error
@@ -108,8 +121,8 @@ func run(sigCh <-chan os.Signal, gracePeriod time.Duration, routines ...Routine)
 	case stopErr = <-stopCh:
 	case <-sigCh:
 	case err := <-doneCh:
-		// If we didn't get a signal, and we aren't stopping because there was an error (from
-		// stopCh), then all the routines must have simply finished.
+		// All the routines have stopped already, either because they simply finished, or because of
+		// an error that we hadn't seen on stopCh yet.
 		return err
 	}
 
@@ -118,11 +131,8 @@ func run(sigCh <-chan os.Signal, gracePeriod time.Duration, routines ...Routine)
 	select {
 	case err := <-doneCh:
 		// We always try to wait for the routines to stop, if we got into this case, then the
-		// routines did all stop within the grace period. If we see a stopErr, it means an error
-		// actually occurred either during initialization, or after a routine had started.
-		if stopErr != nil {
-			return stopErr
-		}
+		// routines did all stop within the grace period. If there's an error, it means one actually
+		// occurred either during initialization, or after a routine had started.
 		return err
 	case <-time.After(gracePeriod):
 		forceCancel()
@@ -130,14 +140,6 @@ func run(sigCh <-chan os.Signal, gracePeriod time.Duration, routines ...Routine)
 	case <-sigCh:
 		forceCancel()
 		return errors.Join(ErrInterrupted, stopErr)
-	}
-}
-
-func sendSignificantError(ctx context.Context, err error, once *sync.Once, stopCh chan error) {
-	if stopErr := significantError(ctx, err); stopErr != nil {
-		once.Do(func() {
-			stopCh <- stopErr
-		})
 	}
 }
 
